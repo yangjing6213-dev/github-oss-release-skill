@@ -23,6 +23,8 @@ EXPECTED_SCRIPTS = (
     "inspect_build_artifacts.py",
     "validate_skill.py",
     "run_scenario_tests.py",
+    "assess_badges.py",
+    "validate_badges.py",
 )
 EXPECTED_TEMPLATES = (
     "PRE-PUBLISH-REPORT.md",
@@ -30,6 +32,8 @@ EXPECTED_TEMPLATES = (
     "UPDATE-REPORT.md",
     "DEPENDABOT-REPORT.md",
     "LEGACY-WORKSPACE-DO-NOT-PUSH.md",
+    "BADGE-ASSESSMENT-REPORT.md",
+    "BADGE-PORTFOLIO-REPORT.md",
 )
 APPROVAL_WORDS = {
     "APPROVE_GITHUB_PUBLISH",
@@ -37,6 +41,7 @@ APPROVAL_WORDS = {
     "APPROVE_GITHUB_RELEASE",
     "APPROVE_GIT_HISTORY_REMEDIATION",
     "APPROVE_REMOTE_DESTRUCTIVE_CHANGE",
+    "APPROVE_GITHUB_WORKFLOW_SCOPE_REFRESH",
 }
 SECRET_RE = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)",
@@ -45,6 +50,7 @@ SECRET_RE = re.compile(
 ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]:\\[A-Za-z0-9_.-]+(?:\\[^\s\"'<>]+)+|/(?:Users|home)/[A-Za-z0-9_.-]+(?:/[^\s\"'<>]+)+)")
 GITHUB_ACCOUNT_RE = re.compile(r"(?:https?://|git@)github\.com[/:]([^/\s]+)/([^\s/#]+)", re.IGNORECASE)
 NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+LOCAL_REPORT_NAMES = {"PRE-PUBLISH-REPORT.md", "POST-PUBLISH-REPORT.md", "UPDATE-REPORT.md", "DEPENDABOT-REPORT.md"}
 
 
 def _read(path: Path) -> str:
@@ -98,6 +104,8 @@ def _iter_text_files(root: Path) -> list[Path]:
     for path in sorted(root.rglob("*"), key=lambda item: str(item).casefold()):
         if not path.is_file() or ".git" in path.parts:
             continue
+        if ".local-audit" in path.parts or ".local-backup" in path.parts or (path.parent == root and path.name in LOCAL_REPORT_NAMES):
+            continue
         try:
             data = path.read_bytes()
         except OSError:
@@ -129,7 +137,9 @@ def _safety_findings(root: Path, project_name: str | None) -> list[dict[str, Any
             for match in GITHUB_ACCOUNT_RE.finditer(line):
                 owner = match.group(1).strip("<>{}[]")
                 repository = match.group(2).strip("<>{}[]")
-                if owner.lower() in {"owner", "org", "user", "username", "example"} or repository.lower() in {"repo", "repository", "project", "example"}:
+                if "{" in line and "}" in line:
+                    continue
+                if owner.lower() in {"owner", "org", "user", "username", "example", "{path}"} or repository.lower() in {"repo", "repository", "project", "example"}:
                     continue
                 findings.append({"path": shown, "line": line_number, "finding_type": "hardcoded_github_account"})
             if project_name and project_name.lower() not in {"github-oss-release", root.name.lower()} and project_name.lower() in line.lower():
@@ -238,10 +248,95 @@ def validate(root_value: str | Path, *, project_name: str | None = None) -> dict
         errors.append({"code": "contradictory_force_push_rule"})
     checks["authorization_consistency"] = not any(item.get("code") == "authorization_words_missing" for item in errors)
 
+    workflow_markers = {
+        "SKILL.md": [
+            "references/workflow-scope-preflight.md",
+            "APPROVE_GITHUB_WORKFLOW_SCOPE_REFRESH",
+        ],
+        "references/workflow-scope-preflight.md": [
+            "WORKFLOW_SCOPE_PREFLIGHT_REQUIRED",
+            "PUSH_CREDENTIAL_SOURCE_MATCH",
+            "REPOSITORY_CREATION_ALLOWED = NO",
+            "APPROVE_GITHUB_PUBLISH does not authorize credential changes",
+        ],
+        "references/initial-publication.md": [
+            "REPOSITORY_CREATION_ALLOWED = NO",
+            "PUSH_ALLOWED = NO",
+        ],
+        "references/project-updates.md": [
+            "WORKFLOW_SCOPE_CHECK_BEFORE_PUSH = FAIL",
+        ],
+        "references/local-reports-and-resume.md": [
+            "WORKFLOW_SCOPE_EVIDENCE_FINGERPRINT",
+            "WORKFLOW_SCOPE_CHECKED_AT",
+        ],
+        "references/chinese-result-policy.md": [
+            "GitHub Actions 工作流权限尚未准备完成",
+        ],
+        "scripts/inspect_auth.py": [
+            "workflow_scope_status",
+            "credential_source_match",
+        ],
+        "scripts/build_release_manifest.py": [
+            "workflow_file_paths",
+        ],
+        "scripts/run_scenario_tests.py": [
+            "WORKFLOW_IDS",
+        ],
+        "references/badge-policy.md": [
+            "BADGE_POLICY = EVIDENCE_FIRST",
+            "VERIFIED_READY",
+            "BLOCKED_INVALID_EVIDENCE",
+        ],
+        "references/badge-assessment.md": [
+            "scripts/assess_badges.py",
+            "github_write_performed",
+        ],
+        "references/badge-publication.md": [
+            "BADGE_AUDIT",
+            "workflow-scope-preflight.md",
+        ],
+        "references/portfolio-badge-workflow.md": [
+            "PORTFOLIO_BADGE_AUDIT",
+            "STOP_ON_FIRST_WRITE_FAILURE",
+        ],
+        "scripts/assess_badges.py": [
+            "def assess(",
+            "github_write_performed",
+        ],
+        "scripts/validate_badges.py": [
+            "def validate(",
+            "bilingual_badges_match",
+        ],
+    }
+    workflow_errors: list[dict[str, Any]] = []
+    for relative, markers in workflow_markers.items():
+        path = root / relative
+        if not path.is_file():
+            workflow_errors.append({"code": "workflow_scope_file_missing", "path": relative})
+            continue
+        content = _read(path)
+        for marker in markers:
+            if marker not in content:
+                workflow_errors.append(
+                    {
+                        "code": "workflow_scope_marker_missing",
+                        "path": relative,
+                        "detail": marker,
+                    }
+                )
+    inspect_auth_text = _read(root / "scripts" / "inspect_auth.py")
+    if "subprocess.run([\"gh\", \"auth\", \"refresh\"" in inspect_auth_text:
+        workflow_errors.append({"code": "inspect_auth_mutates_credentials"})
+    errors.extend(workflow_errors)
+    checks["workflow_scope_preflight"] = not workflow_errors
+
+    version_match = re.search(r"SKILL_VERSION\s*=\s*(\d+\.\d+\.\d+)", text)
+
     return {
         "skill_root": str(root),
         "skill_name": name or None,
-        "skill_version": "2.0.0" if "2.0.0" in text else None,
+        "skill_version": version_match.group(1) if version_match else None,
         "checks": checks,
         "errors": errors,
         "valid": not errors,
